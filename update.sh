@@ -105,9 +105,14 @@ fits()   { [ -z "$2" ] || php -r 'require $argv[1] . "/vendor/autoload.php";
 
 # Release tags of an official module, newest first (empty if it isn't one, or there's no git)
 module_tags() {
+  local out try
   command -v git >/dev/null || return 0
-  timeout 30 git ls-remote --tags --refs "$MODULE_ORG/$1.git" 2>/dev/null |
-    sed 's#.*refs/tags/##' | grep -E '^v?[0-9]+(\.[0-9]+)*$' | sort -rV
+  for try in 1 2 3; do       # retry: a network hiccup must not look like "no releases"
+    out=$(timeout 30 git ls-remote --tags --refs "$MODULE_ORG/$1.git" 2>/dev/null) && break
+    [ "$(timeout 30 git ls-remote "$MODULE_ORG/$1.git" 2>&1 | grep -c 'not found\|Username')" = 0 ] || return 0
+    sleep 3
+  done
+  echo "$out" | sed 's#.*refs/tags/##' | grep -E '^v?[0-9]+(\.[0-9]+)*$' | sort -rV
 }
 
 # find_update RELEASE_DIR MODULE_DIR TMP: download the newest official release of the
@@ -123,7 +128,7 @@ find_update() {
     [ $broken = yes ] || newer "$v" "$have" || break
     n=$((n + 1)); [ $n -le 8 ] || break
     rm -rf "$tmp/x"; mkdir -p "$tmp/x"
-    curl -fsSL --retry 2 "$MODULE_ORG/$(basename "$d")/releases/download/$t/$(basename "$d")-$v.zip" -o "$tmp/m.zip" &&
+    curl -fsSL --retry 3 "$MODULE_ORG/$(basename "$d")/releases/download/$t/$(basename "$d")-$v.zip" -o "$tmp/m.zip" &&
       unzip -q "$tmp/m.zip" -d "$tmp/x" || continue
     got="$tmp/x/$(basename "$d")"
     [ -f "$got/config/module.ini" ] && [ "$(ini "$got/config/module.ini" name)" = "$name" ] || continue
