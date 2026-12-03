@@ -78,17 +78,48 @@ fi
 
 
 heading "Module patches"
+# Folksonomy fallback: the same one-line fix as folksonomy-4.2.patch, done by search
+# and replace, so line endings or spacing don't matter. Exit 0 = fixed or already fixed.
+folksonomy_fix() {
+  local f="$1/src/View/Helper/TagCount.php"
+  [ -f "$f" ] || return 1
+  grep -q "method_exists(\$adapter, 'createQueryBuilder')" "$f" && return 0
+  cp "$f" "$f.pre-fix" || return 1
+  if php -r '
+      $f = $argv[1]; $s = file_get_contents($f);
+      $re = "/\\\$subQb\s*=\s*\\\$adapter->getEntityManager\(\)\s*->createQueryBuilder\(\)/";
+      if (preg_match_all($re, $s) !== 1) exit(1);
+      $new = "\$subQb = (method_exists(\$adapter, \x27createQueryBuilder\x27) ? \$adapter->createQueryBuilder() : \$adapter->getEntityManager()->createQueryBuilder())";
+      file_put_contents($f, preg_replace($re, str_replace("\\", "\\\\", $new), $s)) or exit(1);
+    ' "$f" && php -l "$f" >/dev/null 2>&1; then
+    rm -f "$f.pre-fix"; return 0
+  fi
+  mv "$f.pre-fix" "$f"; return 1
+}
+
+SKIPPED=()
 for p in Folksonomy:folksonomy-4.2 Feed:feed-autoload CSSEditor:csseditor-no-site; do
   m=${p%%:*}; file="$SME/patches/${p#*:}.patch"; dir="$OMEKA/modules/$m"
   [ -d "$dir" ] || { echo "skip $m (not installed)"; continue; }
-  if (cd "$dir" && patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1); then
+  if (cd "$dir" && patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1) ||
+     { [ "$m" = Folksonomy ] && grep -q "method_exists(\$adapter, 'createQueryBuilder')" "$dir/src/View/Helper/TagCount.php" 2>/dev/null; }; then
     echo "already patched: $m"
-  elif (cd "$dir" && patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1); then
-    (cd "$dir" && patch -p1 -s -f --no-backup-if-mismatch < "$file") || die "patching $m failed"
+  elif (cd "$dir" && patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1) &&
+       (cd "$dir" && patch -p1 -s -f --no-backup-if-mismatch < "$file" >/dev/null 2>&1); then
     echo "patched: $m"
+  elif [ "$m" = Folksonomy ] && folksonomy_fix "$dir"; then
+    echo "patched: $m (search-and-replace; the .patch file didn't fit this copy)"
   else
-    die "$file doesn't fit modules/$m (different version?)"
+    echo "WARNING: couldn't patch $m; leaving it as it is and carrying on"
+    SKIPPED+=("$m")
   fi
+done
+for m in "${SKIPPED[@]}"; do
+  case $m in
+    Folksonomy) echo "  -> Folksonomy unpatched: on 4.2.1 its Tag Cloud block will show an error page. Everything else works." ;;
+    Feed)       echo "  -> Feed unpatched: RSS/Atom feeds stay broken, as they are today." ;;
+    CSSEditor)  echo "  -> CSS Editor unpatched: Universal Viewer's full-screen page stays broken, as it is today." ;;
+  esac
 done
 sudo -n systemctl reload php-fpm 2>/dev/null && echo "reloaded php-fpm" ||
   echo "(couldn't reload php-fpm; ask the admin to, then continue)"
@@ -117,3 +148,4 @@ ALLOW_CORE_CHANGES=yes bash "$UPDATE" prepare || die "prepare failed; the live s
 
 heading "Swap"
 bash "$UPDATE" swap || die "swap failed; see the message above"
+for m in "${SKIPPED[@]}"; do echo "Reminder: $m wasn't patched (see the WARNING above)."; done
