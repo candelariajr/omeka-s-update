@@ -139,44 +139,47 @@ find_update() {
   return 1
 }
 
-# core_changes STOCK_DIR "USED_THEMES": list files in the core code that differ from
-# (or aren't in) the stock release the site runs. The swap replaces all of them with
-# stock files, so a change survives only if every theme a site uses overrides that
-# template (themes/<theme>/view/...). Returns 1 if anything would be lost.
+# core_changes OLD_STOCK NEW_RELEASE [CARRY_TO]: compare Omeka's own files on the live site
+# with the stock release it runs, and decide what happens to each local change:
+#   carried  - copied into the new version (CARRY_TO, if given): files you added that
+#              $VERSION doesn't have, edits to files $VERSION didn't change, and edits
+#              to templates (.phtml), whose local version replaces $VERSION's
+#   LOST     - edits to code that $VERSION also changed; they need doing again by hand
+# Folders and files at the top of the site that stock Omeka doesn't have (backups,
+# clones, robots.txt...) are carried over separately, so they're not listed here.
+# Returns 1 if anything would be lost (unless ALLOW_CORE_CHANGES=yes).
 core_changes() {
-  local stock=$1 used=$2 w f rel tpl t what lost=0 n=0 miss
+  local old=$1 new=$2 to=$3 w f rel top what why lost=0 n=0 t
   w=$(work_name)
   while IFS= read -r f; do
-    rel=${f#"$OMEKA"/}
-    if [ -f "$stock/$rel" ]; then
-      cmp -s "$stock/$rel" "$f" && continue
+    rel=${f#"$OMEKA"/}; top=${rel%%/*}
+    [ -e "$old/$top" ] || continue                 # extra top-level entry: carried over as a whole
+    if [ -f "$old/$rel" ]; then
+      cmp -s "$old/$rel" "$f" && continue
       what="changed"
+      if [ ! -f "$new/$rel" ]; then why="$VERSION removed this file; yours is kept"
+      elif cmp -s "$old/$rel" "$new/$rel"; then why="$VERSION didn't change this file"
+      elif [[ $rel == *.phtml ]]; then why="template; $VERSION also edited it, yours replaces that"
+      else why=""; fi
     else
-      [[ $rel == */* ]] || continue          # extra file at the top: carried over
       what="added  "
+      if [ -e "$new/$rel" ]; then why=""; else why="not in $VERSION"; fi
     fi
     n=$((n + 1))
-    if [[ $rel == application/view/* ]]; then
-      tpl=${rel#application/view/}; miss=
-      for t in $used; do [ -f "$OMEKA/themes/$t/view/$tpl" ] || miss+=" $t"; done
-      if [ -n "${used// /}" ] && [ -z "$miss" ]; then
-        echo "covered $what $rel  (overridden by$(for t in $used; do printf ' themes/%s/view/%s' "$t" "$tpl"; done))"
-        continue
-      fi
-      if [ -n "$miss" ]; then
-        echo "LOST    $what $rel  (to keep it, copy it to:$(for t in $miss; do printf ' themes/%s/view/%s' "$t" "$tpl"; done))"
-      else
-        echo "LOST    $what $rel  (no site uses a theme, so nothing overrides it)"
+    if [ -n "$why" ]; then
+      echo "carried $what $rel  ($why)"
+      if [ -n "$to" ]; then
+        mkdir -p "$(dirname "$to/$rel")" && cp -a "$f" "$to/$rel" || { echo "couldn't copy $rel into $to"; return 1; }
       fi
     else
-      echo "LOST    $what $rel"
+      echo "LOST    $what $rel  ($VERSION changed this file too; redo your change in the new version)"
+      lost=1
     fi
-    lost=1
   done < <(find "$OMEKA" -mindepth 1 \( -path "$OMEKA/files" -o -path "$OMEKA/logs" -o -path "$OMEKA/modules" \
              -o -path "$OMEKA/themes" -o -path "$OMEKA/config" -o -path "$OMEKA/.htaccess" ${w:+-o -path "$OMEKA/$w"} \) -prune \
              -o -type f -print | sort)
   # The bundled theme(s) get replaced too
-  for f in "$stock"/themes/*/; do
+  for f in "$old"/themes/*/; do
     t=$(basename "$f")
     [ -d "$OMEKA/themes/$t" ] || continue
     while IFS= read -r rel; do
@@ -190,12 +193,21 @@ core_changes() {
     if [ "$ALLOW_CORE_CHANGES" = yes ]; then
       echo "ALLOW_CORE_CHANGES=yes: going ahead; the LOST changes above won't be in $VERSION"
     else
-      echo "The upgrade would drop the LOST changes above. Move them out of core (a theme override,"
-      echo "or config/local.config.php), or rerun with ALLOW_CORE_CHANGES=yes to drop them."
+      echo "The upgrade would drop the LOST changes above. Redo them in $VERSION afterwards (or"
+      echo "move them to a theme or module), then rerun with ALLOW_CORE_CHANGES=yes."
       return 1
     fi
   fi
   return 0
+}
+
+# old_stock DIR: download and unpack the stock release the site runs now into DIR/omeka-s
+old_stock() {
+  local v
+  v=$(version_of "$OMEKA")
+  mkdir -p "$1" &&
+    curl -fsSL --retry 3 "https://github.com/omeka/omeka-s/releases/download/v$v/omeka-s-$v.zip" -o "$1/s.zip" &&
+    unzip -q -o "$1/s.zip" -d "$1"
 }
 
 # stage_release DIR: download, verify and unpack $VERSION into DIR/omeka-s
@@ -303,13 +315,9 @@ run_checks() {
     else echo "unused  $c needs Omeka S $need (no site uses it)"; fi
   done
 
-  heading "Local changes to Omeka S's own files ($VERSION replaces these with stock files)"
-  echo "(config/ and .htaccess move to the new version, extra files directly in the site"
-  echo " folder like robots.txt are copied, files/ logs/ modules/ themes/ stay as they are)"
-  if mkdir -p "$tmpd/old" &&
-     curl -fsSL --retry 3 "https://github.com/omeka/omeka-s/releases/download/v$oldv/omeka-s-$oldv.zip" -o "$tmpd/old/s.zip" &&
-     unzip -q "$tmpd/old/s.zip" -d "$tmpd/old"; then
-    core_changes "$tmpd/old/omeka-s" "$used" || problems=1
+  heading "Local changes to Omeka S's own files"
+  if old_stock "$tmpd/old"; then
+    core_changes "$tmpd/old/omeka-s" "$tmpd/omeka-s" || problems=1
   else
     echo "couldn't download stock $oldv to compare against"; problems=1
   fi
@@ -340,7 +348,7 @@ prepare() {
       > "$WORK/.htaccess" || die "can't write $WORK/.htaccess"
   fi
   rm -f "$READY"
-  rm -rf "$NEW" "$FAILED" "$STOCK" "$WORK/omeka-s" "$WORK"/omeka-s-*.zip
+  rm -rf "$NEW" "$FAILED" "$STOCK" "$WORK/omeka-s" "$WORK"/omeka-s-*.zip "$WORK/stock-old"
 
   heading "2. Database backup -> $DUMP"
   load_db_creds
@@ -373,6 +381,13 @@ prepare() {
     [ -e "$NEW/$c" ] || cp -a "$OMEKA/$c" "$NEW/$c" || die "couldn't copy $OMEKA/$c"
   done
 
+  # Your changes to Omeka's own files (see core_changes)
+  echo "carrying your changes to Omeka's own files into $VERSION:"
+  rm -rf "$WORK/stock-old"
+  old_stock "$WORK/stock-old" || die "couldn't download stock $(version_of "$OMEKA") to compare against"
+  core_changes "$WORK/stock-old/omeka-s" "$NEW" "$NEW" || die "local changes would be lost (see above)"
+  rm -rf "$WORK/stock-old"
+
   heading "4. Update official modules in the staging copy"
   for d in "$NEW"/modules/*/; do
     d=${d%/}; c=$(basename "$d")
@@ -390,6 +405,16 @@ prepare() {
 
   # Readable by the web server, whatever modes the copied modules/themes had
   chmod -R u+rwX,go+rX "$NEW" || die "couldn't set permissions in $NEW"
+  # Shared group setup (e.g. root:webdev with g+ws): give the new code the same group
+  # and group-write as application/ has now, so the group can still edit it
+  if [ -g "$OMEKA/application" ] && [ -n "$(find "$OMEKA/application" -maxdepth 0 -perm -g+w)" ]; then
+    if chgrp -R --reference="$OMEKA/application" "$NEW" 2>/dev/null &&
+       chmod -R g+w "$NEW" && find "$NEW" -type d -exec chmod g+s {} +; then
+      echo "new code: group $(stat -c %G "$OMEKA/application"), group-writable, like the live site"
+    else
+      echo "note: couldn't give the new code group $(stat -c %G "$OMEKA/application"); check its group after the swap"
+    fi
+  fi
   # config/ itself replaces yours, so give it your folder's mode and group
   chmod --reference="$OMEKA/config" "$NEW/config" 2>/dev/null
   chgrp --reference="$OMEKA/config" "$NEW/config" 2>/dev/null ||
